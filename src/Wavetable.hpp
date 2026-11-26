@@ -1,7 +1,6 @@
 #pragma once
 #include <rack.hpp>
 #include <osdialog.h>
-#include "dr_wav.h"
 #include <thread>
 
 
@@ -173,29 +172,29 @@ struct Wavetable {
 		std::this_thread::sleep_for(std::chrono::duration<double>(100e-6));
 
 		std::string ext = string::lowercase(system::getExtension(path));
-		if (ext == ".wav") {
-			// Load WAV
-			drwav wav;
-#if defined ARCH_WIN
-			if (!drwav_init_file_w(&wav, string::UTF8toUTF16(path).c_str(), NULL))
-#else
-			if (!drwav_init_file(&wav, path.c_str(), NULL))
-#endif
+		if (ext == ".wav" || ext == ".aif" || ext == ".aiff") {
+			Ref audioFile = CALL_GLOBAL(rack_AudioFile, open, path.c_str());
+			if (!audioFile)
 				return;
 
-			size_t len = wav.totalPCMFrameCount * wav.channels;
-			if (len == 0 || len >= (1 << 20))
+			int64_t frameCount = GET(audioFile, rack_AudioFile, frameCount);
+			uint32_t channelCount = GET(audioFile, rack_AudioFile, channelCount);
+			if (frameCount <= 0 || !channelCount || frameCount > ((1 << 20) - 1) / channelCount)
 				return;
 
-			samples.clear();
-			samples.resize(len);
+			std::vector<float> loadedSamples(frameCount * channelCount);
+			for (int64_t frame = 0; frame < frameCount;) {
+				int64_t framesRead = CALL(audioFile, rack_AudioFile, read, loadedSamples.data() + frame * channelCount, frameCount - frame);
+				if (framesRead <= 0)
+					return;
+				frame += framesRead;
+			}
+			samples.swap(loadedSamples);
 
-			// If sample rate is a power of 2, set waveLen to it.
-			if ((wav.sampleRate & (wav.sampleRate - 1)) == 0)
-				waveLen = wav.sampleRate;
-
-			drwav_read_pcm_frames_f32(&wav, wav.totalPCMFrameCount, samples.data());
-			drwav_uninit(&wav);
+			// If the sample rate is a power of 2, use it as the wave length.
+			uint32_t sampleRate = GET(audioFile, rack_AudioFile, sampleRate);
+			if (sampleRate && (sampleRate & (sampleRate - 1)) == 0)
+				waveLen = sampleRate;
 		}
 		else {
 			// Load bytes from file
@@ -257,23 +256,11 @@ struct Wavetable {
 		if (samples.size() == 0)
 			return;
 
-		drwav_data_format format;
-		format.container = drwav_container_riff;
-		format.format = DR_WAVE_FORMAT_PCM;
-		format.channels = 1;
-		format.sampleRate = waveLen;
-		format.bitsPerSample = 16;
-
-		drwav wav;
-		if (!drwav_init_file_write(&wav, path.c_str(), &format, NULL))
+		Ref audioFile = CALL_GLOBAL(rack_AudioFile, createFile, path.c_str(), RACK_AUDIO_FILE_WAV_S16, 1, waveLen);
+		if (!audioFile)
 			return;
-
-		int16_t* buf = new int16_t[samples.size()];
-		drwav_f32_to_s16(buf, samples.data(), samples.size());
-		drwav_write_pcm_frames(&wav, samples.size(), buf);
-		delete[] buf;
-
-		drwav_uninit(&wav);
+		if (!CALL(audioFile, rack_AudioFile, write, samples.data(), samples.size()) || !CALL(audioFile, rack_AudioFile, close))
+			WARN("Could not save wavetable to %s", path.c_str());
 	}
 
 	void saveDialog() const {
